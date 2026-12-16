@@ -222,6 +222,7 @@ type setupOpts struct {
 	APIURL          string
 	Username        string
 	Password        string
+	OTP             string
 	OrgID           string
 	IntegrationName string
 	Description     string
@@ -249,6 +250,7 @@ func registerSetupFlags(fs *flag.FlagSet) *setupFlagResult {
 	fs.StringVar(&r.Opts.APIURL, "api-url", "", "Legion API URL (skips environment selector)")
 	fs.StringVar(&r.Opts.Username, "username", "", "Username for authentication")
 	fs.StringVar(&r.Opts.Password, "password", "", "Password for authentication")
+	fs.StringVar(&r.Opts.OTP, "otp", "", "One-time code for accounts with MFA")
 	fs.StringVar(&r.Opts.OrgID, "org-id", "", "Organization ID (skips org selector)")
 	fs.StringVar(&r.Opts.IntegrationName, "integration-name", "", "Integration name")
 	fs.StringVar(&r.Opts.Description, "description", "", "Integration description")
@@ -271,6 +273,7 @@ func registerSetupFlags(fs *flag.FlagSet) *setupFlagResult {
 //	--api-url          → LEGION_AUTH_API_URL
 //	--username         → LEGION_AUTH_USERNAME
 //	--password         → LEGION_AUTH_PASSWORD
+//	--otp              → LEGION_AUTH_OTP
 //	--org-id           → LEGION_AUTH_ORG_ID
 //	--integration-name → LEGION_AUTH_INTEGRATION_NAME
 //	--description      → LEGION_AUTH_DESCRIPTION
@@ -302,6 +305,7 @@ func applySetupEnvDefaults(r *setupFlagResult) {
 	envStr(&r.Opts.APIURL, "LEGION_API_URL") // deprecated; prefer LEGION_AUTH_API_URL
 	envStr(&r.Opts.Username, "LEGION_AUTH_USERNAME")
 	envStr(&r.Opts.Password, "LEGION_AUTH_PASSWORD")
+	envStr(&r.Opts.OTP, "LEGION_AUTH_OTP")
 	envStr(&r.Opts.OrgID, "LEGION_AUTH_ORG_ID")
 	envStr(&r.Opts.IntegrationName, "LEGION_AUTH_INTEGRATION_NAME")
 	envStr(&r.Opts.Description, "LEGION_AUTH_DESCRIPTION")
@@ -727,7 +731,8 @@ func getKeycloakFallbackConfig() OAuthConfig {
 	}
 }
 
-func authenticateUser(tokenEndpoint, username, password string) (string, error) {
+// authenticateUser performs the ROPC password grant; otp goes in Keycloak's totp parameter.
+func authenticateUser(tokenEndpoint, username, password, otp string) (string, error) {
 	clientID := os.Getenv("KEYCLOAK_CLIENT_ID")
 	if clientID == "" {
 		clientID = "frontend...orion"
@@ -738,6 +743,9 @@ func authenticateUser(tokenEndpoint, username, password string) (string, error) 
 	data.Set("grant_type", "password")
 	data.Set("username", username)
 	data.Set("password", password)
+	if otp != "" {
+		data.Set("totp", otp)
+	}
 
 	headers := map[string]string{"Content-Type": "application/x-www-form-urlencoded"}
 
@@ -747,6 +755,16 @@ func authenticateUser(tokenEndpoint, username, password string) (string, error) 
 		return "", err
 	}
 	return resp.AccessToken, nil
+}
+
+// authFailed wraps a flag-path login error. Keycloak answers a missing OTP
+// with the same invalid_grant as a wrong password, so name the OTP inputs.
+func authFailed(err error, otp string) error {
+	var httpErr *HTTPError
+	if otp == "" && errors.As(err, &httpErr) && strings.Contains(httpErr.Body, "invalid_grant") {
+		return fmt.Errorf("auth failed: %w (if this account has MFA, pass --otp or LEGION_AUTH_OTP)", err)
+	}
+	return fmt.Errorf("auth failed: %w", err)
 }
 
 func getOrganizationsPage(legionAPIURL, token string, offset, limit int) (*PagedOrganizations, error) {
@@ -1687,18 +1705,23 @@ func interactiveSetup(opts setupOpts) error {
 	var token string
 	if opts.Username != "" && opts.Password != "" {
 		var err error
-		token, err = authenticateUser(oauthCfg.TokenEndpoint, username, opts.Password)
+		token, err = authenticateUser(oauthCfg.TokenEndpoint, username, opts.Password, opts.OTP)
 		if err != nil {
-			return fmt.Errorf("auth failed: %w", err)
+			return authFailed(err, opts.OTP)
 		}
 	} else {
 		if opts.Username == "" {
 			printInfo("\nEnter Credentials")
 		}
+		otp := opts.OTP
 		for {
 			password := readPasswordSimple("Password: ")
+			if otp == "" {
+				otp = inputPrompt("OTP code (empty if MFA is not enabled): ")
+			}
 			var err error
-			token, err = authenticateUser(oauthCfg.TokenEndpoint, username, password)
+			token, err = authenticateUser(oauthCfg.TokenEndpoint, username, password, otp)
+			otp = ""
 			if err == nil {
 				break
 			}
@@ -2258,6 +2281,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "          --api-url        Legion API URL (skips environment selector)")
 		fmt.Fprintln(os.Stderr, "          --username       Username for authentication")
 		fmt.Fprintln(os.Stderr, "          --password       Password for authentication")
+		fmt.Fprintln(os.Stderr, "          --otp            One-time code for accounts with MFA")
 		fmt.Fprintln(os.Stderr, "          --org-id         Organization ID (skips org selector)")
 		fmt.Fprintln(os.Stderr, "          --integration-name  Integration name")
 		fmt.Fprintln(os.Stderr, "          --description    Integration description")

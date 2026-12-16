@@ -2,12 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -440,6 +442,7 @@ func TestSetupFlags_AllFlags(t *testing.T) {
 		"--api-url", "https://legion.example.com",
 		"--username", "admin",
 		"--password", "s3cret",
+		"--otp", "123456",
 		"--org-id", "org-123",
 		"--integration-name", "MY-BOX",
 		"--description", "My integration",
@@ -467,6 +470,7 @@ func TestSetupFlags_AllFlags(t *testing.T) {
 		{"APIURL", opts.APIURL, "https://legion.example.com"},
 		{"Username", opts.Username, "admin"},
 		{"Password", opts.Password, "s3cret"},
+		{"OTP", opts.OTP, "123456"},
 		{"OrgID", opts.OrgID, "org-123"},
 		{"IntegrationName", opts.IntegrationName, "MY-BOX"},
 		{"Description", opts.Description, "My integration"},
@@ -599,6 +603,7 @@ func TestApplySetupEnvDefaults_FillsEmptyFields(t *testing.T) {
 		"LEGION_AUTH_API_URL":          "https://env.example.com",
 		"LEGION_AUTH_USERNAME":         "envuser",
 		"LEGION_AUTH_PASSWORD":         "envpass",
+		"LEGION_AUTH_OTP":              "654321",
 		"LEGION_AUTH_ORG_ID":           "env-org",
 		"LEGION_AUTH_INTEGRATION_NAME": "env-integration",
 		"LEGION_AUTH_DESCRIPTION":      "env description",
@@ -631,6 +636,7 @@ func TestApplySetupEnvDefaults_FillsEmptyFields(t *testing.T) {
 		{"APIURL", r.Opts.APIURL, "https://env.example.com"},
 		{"Username", r.Opts.Username, "envuser"},
 		{"Password", r.Opts.Password, "envpass"},
+		{"OTP", r.Opts.OTP, "654321"},
 		{"OrgID", r.Opts.OrgID, "env-org"},
 		{"IntegrationName", r.Opts.IntegrationName, "env-integration"},
 		{"Description", r.Opts.Description, "env description"},
@@ -1124,5 +1130,62 @@ func TestManifest_JSONOmitsEmptyScopes(t *testing.T) {
 
 	if _, ok := oauthRaw["scopes"]; ok {
 		t.Error("expected scopes to be omitted when nil")
+	}
+}
+
+func TestAuthenticateUser_SendsTOTPOnlyWhenGiven(t *testing.T) {
+	useHTTPClient(t, &http.Client{})
+	for _, otp := range []string{"", "123456"} {
+		var form map[string][]string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := r.ParseForm(); err != nil {
+				t.Errorf("parse form: %v", err)
+			}
+			form = r.PostForm
+			if _, err := w.Write([]byte(`{"access_token":"tok"}`)); err != nil {
+				t.Errorf("write response: %v", err)
+			}
+		}))
+
+		token, err := authenticateUser(srv.URL, "user", "pass", otp)
+		srv.Close()
+		if err != nil {
+			t.Fatalf("otp=%q: %v", otp, err)
+		}
+		if token != "tok" {
+			t.Errorf("otp=%q: token = %q, want tok", otp, token)
+		}
+		got, sent := form["totp"]
+		if otp == "" && sent {
+			t.Errorf("totp sent without an OTP: %v", got)
+		}
+		if otp != "" && (len(got) != 1 || got[0] != otp) {
+			t.Errorf("totp = %v, want [%s]", got, otp)
+		}
+	}
+}
+
+func TestAuthFailed(t *testing.T) {
+	const hint = "pass --otp or LEGION_AUTH_OTP"
+	invalidGrant := &HTTPError{StatusCode: 401, Body: `{"error":"invalid_grant","error_description":"Invalid user credentials"}`}
+	cases := []struct {
+		name     string
+		err      error
+		otp      string
+		wantHint bool
+	}{
+		{"invalid_grant without otp", invalidGrant, "", true},
+		{"invalid_grant with otp", invalidGrant, "123456", false},
+		{"other error body", &HTTPError{StatusCode: 400, Body: `{"error":"unauthorized_client"}`}, "", false},
+	}
+	for _, c := range cases {
+		err := authFailed(c.err, c.otp)
+		if got := strings.Contains(err.Error(), hint); got != c.wantHint {
+			t.Errorf("%s: hint present = %v, want %v (%v)", c.name, got, c.wantHint, err)
+		}
+		var httpErr *HTTPError
+		if !errors.As(err, &httpErr) {
+			t.Errorf("%s: *HTTPError not reachable via errors.As", c.name)
+		}
 	}
 }
