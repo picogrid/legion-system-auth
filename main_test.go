@@ -852,7 +852,7 @@ func TestEntityTypeMapping(t *testing.T) {
 	}
 
 	t.Run("valid types accepted", func(t *testing.T) {
-		for _, name := range []string{"lander", "helios", "portal", "dev-unit"} {
+		for _, name := range []string{"lander", "helios", "portal", "dev-unit", "peregrine"} {
 			if !isValid(name) {
 				t.Errorf("expected %q to be valid", name)
 			}
